@@ -124,6 +124,14 @@ pub(crate) fn decode_changes_header(
         peers.push(peer_id);
     }
     let mut bytes = &bytes[peers_bytes_len..];
+    // Every change but the last spends at least one byte on its length
+    // below, so a count the bytes cannot hold is refused before anything is
+    // reserved for it.
+    if n_changes - 1 > bytes.len() {
+        return Err(LoroError::DecodeError(
+            "Decode block error: more changes than bytes".into(),
+        ));
+    }
 
     // ┌───────────────────┬──────────────────────────────────────────┐    │
     // │ LEB First Counter │         N LEB128 Change AtomLen          │◁───┼─────  Important metadata
@@ -156,7 +164,22 @@ pub(crate) fn decode_changes_header(
     let (deps_len, bytes) = dep_len_decoder
         .take_n_finalize(n_changes)
         .map_err(|_| LoroError::DecodeError("Decode block error: invalid deps".into()))?;
-    let other_dep_num = deps_len.iter().sum::<usize>();
+    // A change depends on at most one change of each peer, and every
+    // dependency's counter spends at least one bit of what is left.
+    let other_dep_num = deps_len.iter().try_fold(0usize, |acc, len| {
+        if *len > peer_num {
+            return None;
+        }
+        acc.checked_add(*len)
+    });
+    let other_dep_num = match other_dep_num {
+        Some(n) if n <= bytes.len().saturating_mul(8).saturating_add(1) => n,
+        _ => {
+            return Err(LoroError::DecodeError(
+                "Decode block error: more dependencies than bytes".into(),
+            ))
+        }
+    };
     let dep_peer_decoder = AnyRleDecoder::<usize>::new(bytes);
     let (dep_peers, bytes) = dep_peer_decoder
         .take_n_finalize(other_dep_num)
@@ -244,4 +267,43 @@ pub(crate) fn decode_changes_header(
 struct EncodedDeps {
     peer_idx: AnyRleEncoder<u32>,
     counter: DeltaOfDeltaEncoder,
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn one_peer() -> Vec<u8> {
+        let mut bytes = vec![1];
+        bytes.extend_from_slice(&7u64.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_change_count_the_bytes_cannot_hold_is_refused() {
+        let err = decode_changes_header(&one_peer(), u32::MAX as usize, 0, 1, 0, 1)
+            .expect_err("four billion changes in nine bytes");
+        assert!(err.to_string().contains("more changes than bytes"), "{err}");
+    }
+
+    #[test]
+    fn a_dependency_count_the_bytes_cannot_hold_is_refused() {
+        let mut bytes = one_peer();
+        let mut dep_self = BoolRleEncoder::new();
+        dep_self.append(false).unwrap();
+        bytes.extend(dep_self.finish().unwrap());
+        for declared in [1usize << 40, 1] {
+            let mut deps = bytes.clone();
+            let mut dep_len = AnyRleEncoder::<usize>::new();
+            dep_len.append(declared).unwrap();
+            deps.extend(dep_len.finish().unwrap());
+            let err = decode_changes_header(&deps, 1, 0, 1, 0, 1)
+                .expect_err("dependencies with no bytes behind them");
+            assert!(
+                err.to_string().contains("more dependencies than bytes")
+                    || err.to_string().contains("invalid deps"),
+                "{declared}: {err}"
+            );
+        }
+    }
 }
