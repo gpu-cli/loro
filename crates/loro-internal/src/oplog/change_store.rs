@@ -36,6 +36,7 @@ use std::{
 use tracing::{info_span, warn};
 mod block_encode;
 mod block_meta_encode;
+mod delta_of_delta;
 pub(super) mod iter;
 
 #[cfg(not(test))]

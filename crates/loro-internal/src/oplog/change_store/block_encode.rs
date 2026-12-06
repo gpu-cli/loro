@@ -77,7 +77,7 @@ use loro_common::{
 use once_cell::sync::OnceCell;
 use rle::HasLength;
 use serde::{Deserialize, Serialize};
-use serde_columnar::{columnar, AnyRleDecoder, DeltaOfDeltaDecoder, Itertools};
+use serde_columnar::{columnar, AnyRleDecoder, Itertools};
 use tracing::info;
 
 use super::block_meta_encode::decode_changes_header;
@@ -560,10 +560,7 @@ pub fn decode_block(
     } = doc;
     let n_changes = n_changes as usize;
     let mut changes = Vec::with_capacity(n_changes);
-    let timestamp_decoder = DeltaOfDeltaDecoder::<i64>::new(&change_meta)
-        .map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    let (timestamps, bytes) = timestamp_decoder
-        .take_n_finalize(n_changes)
+    let (timestamps, bytes) = super::delta_of_delta::take_n::<i64>(&change_meta, n_changes)
         .map_err(|_| LoroError::DecodeDataCorruptionError)?;
     let commit_msg_len_decoder = AnyRleDecoder::<u32>::new(bytes);
     let (commit_msg_lens, commit_msgs) = commit_msg_len_decoder
