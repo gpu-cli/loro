@@ -236,13 +236,8 @@ fn count_map_state(
         .filter(|len| *len <= rest.len())
         .ok_or_else(|| corrupt("peer table"))?;
     let (table, mut versions) = rest.split_at(table_len);
-    let peer_at = |i: u64| -> LoroResult<PeerID> {
-        let at = usize::try_from(i).ok().and_then(|i| i.checked_mul(8));
-        at.and_then(|at| table.get(at..at + 8))
-            .and_then(|b| <[u8; 8]>::try_from(b).ok())
-            .map(PeerID::from_le_bytes)
-            .ok_or_else(|| corrupt("peer index"))
-    };
+    let peer_at =
+        |i: u64| -> LoroResult<PeerID> { peer_in(table, i).ok_or_else(|| corrupt("peer index")) };
 
     keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let mut entries = RootMapEntries::default();
@@ -261,6 +256,15 @@ fn count_map_state(
         }
     }
     Ok(entries)
+}
+
+/// The `i`th peer of a peer table of 8-byte little-endian ids; `None` for
+/// an index past the table, however large, without overflowing.
+fn peer_in(table: &[u8], i: u64) -> Option<PeerID> {
+    let at = usize::try_from(i).ok()?.checked_mul(8)?;
+    let end = at.checked_add(8)?;
+    let bytes = table.get(at..end)?;
+    <[u8; 8]>::try_from(bytes).ok().map(PeerID::from_le_bytes)
 }
 
 fn read_leb(bytes: &mut &[u8]) -> LoroResult<u64> {
@@ -425,5 +429,22 @@ impl<'de> Visitor<'de> for SkipBytes {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         while seq.next_element::<u8>()?.is_some() {}
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::peer_in;
+
+    #[test]
+    fn a_peer_index_past_the_table_is_none_however_large() {
+        let table: Vec<u8> = (1u64..=2).flat_map(u64::to_le_bytes).collect();
+        assert_eq!(peer_in(&table, 0), Some(1));
+        assert_eq!(peer_in(&table, 1), Some(2));
+        assert_eq!(peer_in(&table, 2), None);
+        let last = (usize::MAX / 8) as u64;
+        for i in [last - 1, last, last + 1, u64::MAX] {
+            assert_eq!(peer_in(&table, i), None, "{i}");
+        }
     }
 }
