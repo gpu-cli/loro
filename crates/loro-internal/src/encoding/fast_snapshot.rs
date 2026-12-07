@@ -500,6 +500,61 @@ mod tests {
     }
 
     #[test]
+    fn shallow_snapshot_with_a_malformed_entry_is_refused_not_a_panic() {
+        let source = LoroDoc::new_auto_commit();
+        source.get_map("root").insert("value", 1).unwrap();
+        source.commit_then_renew();
+        let encoded = source
+            .export(ExportMode::shallow_snapshot(&source.oplog_frontiers()))
+            .unwrap();
+        let parsed = crate::encoding::parse_header_and_body(&encoded, true).unwrap();
+        let sections = _decode_snapshot_bytes(Bytes::copy_from_slice(parsed.body)).unwrap();
+        assert!(!sections.shallow_root_state_bytes.is_empty());
+        let root = loro_common::ContainerID::new_root("root", crate::ContainerType::Map);
+
+        // A wrapper cut off after its kind, a depth that never ends, and a
+        // key that is no container id.
+        let malformed: [(Vec<u8>, Bytes); 3] = [
+            (
+                root.to_bytes(),
+                Bytes::from(vec![crate::ContainerType::Map.to_u8()]),
+            ),
+            (
+                root.to_bytes(),
+                Bytes::from(vec![crate::ContainerType::Map.to_u8(), 0x80]),
+            ),
+            (
+                vec![0xff],
+                Bytes::from(vec![crate::ContainerType::Map.to_u8(), 0, 0]),
+            ),
+        ];
+        for (key, value) in malformed {
+            let state = KvWrapper::new_mem();
+            state
+                .import(sections.shallow_root_state_bytes.clone())
+                .unwrap();
+            state.insert(&key, value);
+            let target = LoroDoc::new();
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_snapshot_inner(
+                    Snapshot {
+                        oplog_bytes: sections.oplog_bytes.clone(),
+                        state_bytes: sections.state_bytes.clone(),
+                        shallow_root_state_bytes: state.export(),
+                    },
+                    &target,
+                    Default::default(),
+                )
+            }))
+            .expect("a malformed shallow root entry must not panic");
+            assert!(
+                decoded.is_err(),
+                "a malformed shallow root entry is refused"
+            );
+        }
+    }
+
+    #[test]
     fn full_export_round_trips_malformed_lazy_wrapper_but_shallow_rejects() {
         let source = LoroDoc::new_auto_commit();
         source.get_map("root").insert("value", 1).unwrap();

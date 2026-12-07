@@ -480,13 +480,23 @@ impl InnerStore {
             .import(bytes_b)
             .map_err(|e| loro_common::LoroError::DecodeError(e.into_boxed_str()))?;
         self.kv.remove(FRONTIERS_KEY);
-        let entries = self.kv.scan_all_entries();
+        // Every entry is decoded here, so a key or header that does not
+        // decode is refused as the import's error rather than a panic.
+        let entries = self
+            .kv
+            .scan_all_entries()
+            .into_iter()
+            .map(|(k, v)| {
+                Ok((
+                    ContainerID::try_from_bytes(&k)?,
+                    ContainerWrapper::try_new_from_bytes(v)?,
+                ))
+            })
+            .collect::<LoroResult<Vec<_>>>()?;
         let store = &mut self.store;
         let arena = &self.arena;
         arena.with_guards(|guards| {
-            for (k, v) in entries {
-                let cid = ContainerID::from_bytes(&k);
-                let c = ContainerWrapper::new_from_bytes(v);
+            for (cid, c) in entries {
                 let parent = c.parent();
                 let idx = guards.register_container(&cid);
                 let p = parent.as_ref().map(|p| guards.register_container(p));
