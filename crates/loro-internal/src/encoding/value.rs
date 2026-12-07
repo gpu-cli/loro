@@ -596,6 +596,11 @@ pub struct ValueWriter {
     buffer: Vec<u8>,
 }
 
+/// The fewest bytes a list item can take: its kind.
+const LIST_ITEM_MIN_BYTES: usize = 1;
+/// The fewest bytes a map entry can take: its key index and its kind.
+const MAP_ITEM_MIN_BYTES: usize = 2;
+
 pub struct ValueReader<'a> {
     raw: &'a [u8],
 }
@@ -630,28 +635,30 @@ impl<'a> ValueReader<'a> {
             LoroValueKind::Str => LoroValue::String((self.read_str()?.to_owned()).into()),
             LoroValueKind::List => {
                 let len = self.read_usize()?;
-                if len > MAX_COLLECTION_SIZE {
-                    return Err(LoroError::DecodeDataCorruptionError);
-                }
+                self.check_collection_len(len, LIST_ITEM_MIN_BYTES, 0)?;
                 let mut ans = Vec::with_capacity(len);
                 for i in 0..len {
-                    ans.push(self.recursive_read_value_type_and_content(keys, id.inc(i as i32))?);
+                    let owed = (len - i - 1) * LIST_ITEM_MIN_BYTES;
+                    ans.push(self.recursive_read_value_type_and_content(
+                        keys,
+                        id.inc(i as i32),
+                        owed,
+                    )?);
                 }
                 ans.into()
             }
             LoroValueKind::Map => {
                 let len = self.read_usize()?;
-                if len > MAX_COLLECTION_SIZE {
-                    return Err(LoroError::DecodeDataCorruptionError);
-                }
+                self.check_collection_len(len, MAP_ITEM_MIN_BYTES, 0)?;
                 let mut ans = FxHashMap::with_capacity_and_hasher(len, Default::default());
-                for _ in 0..len {
+                for i in 0..len {
                     let key_idx = self.read_usize()?;
                     let key = keys
                         .get(key_idx)
                         .ok_or(LoroError::DecodeDataCorruptionError)?
                         .to_string();
-                    let value = self.recursive_read_value_type_and_content(keys, id)?;
+                    let owed = (len - i - 1) * MAP_ITEM_MIN_BYTES;
+                    let value = self.recursive_read_value_type_and_content(keys, id, owed)?;
                     ans.insert(key, value);
                 }
                 ans.into()
@@ -673,10 +680,13 @@ impl<'a> ValueReader<'a> {
     ///
     /// This method avoids using recursive calls to read deeply nested values.
     /// Otherwise, it may cause stack overflow.
+    /// `owed` is the bytes the enclosing collection's later items still
+    /// need.
     fn recursive_read_value_type_and_content(
         &mut self,
         keys: &[InternalString],
         id: ID,
+        owed: usize,
     ) -> LoroResult<LoroValue> {
         #[derive(Debug)]
         enum Task {
@@ -721,12 +731,23 @@ impl<'a> ValueReader<'a> {
             }
         }
         let mut stack = vec![Task::Init];
+        // Bytes the open lists and maps, and the caller's, still need for
+        // the items they declared: a nested collection is measured against
+        // what is left after them, so the capacities reserved together never
+        // exceed the input.
+        let mut promised = owed;
         while let Some(mut task) = stack.pop() {
             if task.should_read() {
-                let key_idx = if matches!(task, Task::ReadMap { .. }) {
-                    self.read_usize()?
-                } else {
-                    0
+                let key_idx = match task {
+                    Task::ReadMap { .. } => {
+                        promised -= MAP_ITEM_MIN_BYTES;
+                        self.read_usize()?
+                    }
+                    Task::ReadList { .. } => {
+                        promised -= LIST_ITEM_MIN_BYTES;
+                        0
+                    }
+                    Task::Init => 0,
                 };
                 let kind = self.read_u8()?;
                 let kind =
@@ -740,9 +761,8 @@ impl<'a> ValueReader<'a> {
                     LoroValueKind::Str => LoroValue::String((self.read_str()?.to_owned()).into()),
                     LoroValueKind::List => {
                         let len = self.read_usize()?;
-                        if len > MAX_COLLECTION_SIZE {
-                            return Err(LoroError::DecodeDataCorruptionError);
-                        }
+                        self.check_collection_len(len, LIST_ITEM_MIN_BYTES, promised)?;
+                        promised += len * LIST_ITEM_MIN_BYTES;
                         let ans = Vec::with_capacity(len);
                         stack.push(task);
                         stack.push(Task::ReadList {
@@ -754,10 +774,8 @@ impl<'a> ValueReader<'a> {
                     }
                     LoroValueKind::Map => {
                         let len = self.read_usize()?;
-                        if len > MAX_COLLECTION_SIZE {
-                            return Err(LoroError::DecodeDataCorruptionError);
-                        }
-
+                        self.check_collection_len(len, MAP_ITEM_MIN_BYTES, promised)?;
+                        promised += len * MAP_ITEM_MIN_BYTES;
                         let ans = FxHashMap::with_capacity_and_hasher(len, Default::default());
                         stack.push(task);
                         stack.push(Task::ReadMap {
@@ -855,6 +873,25 @@ impl<'a> ValueReader<'a> {
         }
 
         unreachable!();
+    }
+
+    /// Refuse a declared collection length the remaining bytes cannot hold,
+    /// before anything is reserved for it: every item takes at least
+    /// `item_min_bytes`, and `promised` bytes are already owed to items
+    /// declared by the collections that enclose it.
+    fn check_collection_len(
+        &self,
+        len: usize,
+        item_min_bytes: usize,
+        promised: usize,
+    ) -> LoroResult<()> {
+        let needed = len
+            .checked_mul(item_min_bytes)
+            .and_then(|n| n.checked_add(promised));
+        match needed {
+            Some(needed) if len <= MAX_COLLECTION_SIZE && needed <= self.raw.len() => Ok(()),
+            _ => Err(LoroError::DecodeDataCorruptionError),
+        }
     }
 
     pub fn read_i64(&mut self) -> LoroResult<i64> {
@@ -1156,6 +1193,59 @@ fn get_loro_value_kind(value: &LoroValue) -> LoroValueKind {
 mod tests {
     use super::*;
     use crate::{container::tree::tree_op::TreeOp, fx_map};
+
+    const KIND_NULL: u8 = 0;
+    const KIND_LIST: u8 = 7;
+    const KIND_MAP: u8 = 8;
+
+    fn leb(n: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        leb128::write::unsigned(&mut out, n).unwrap();
+        out
+    }
+
+    fn read(bytes: &[u8]) -> LoroResult<LoroValue> {
+        ValueReader::new(bytes).read_value_type_and_content(&["k".into()], ID::new(1, 0))
+    }
+
+    #[test]
+    fn a_declared_length_the_bytes_cannot_hold_is_refused() {
+        for kind in [KIND_LIST, KIND_MAP] {
+            // Just under the old cap: 2^28 values would reserve gigabytes.
+            let mut bytes = vec![kind];
+            bytes.extend(leb((1 << 28) - 1));
+            bytes.extend([KIND_NULL; 6]);
+            assert!(read(&bytes).is_err(), "kind {kind}");
+        }
+        // One item more than the bytes behind the length.
+        let mut bytes = vec![KIND_LIST];
+        bytes.extend(leb(4));
+        bytes.extend([KIND_NULL; 3]);
+        assert!(read(&bytes).is_err());
+        bytes.push(KIND_NULL);
+        assert_eq!(read(&bytes).unwrap(), vec![LoroValue::Null; 4].into());
+    }
+
+    #[test]
+    fn a_nested_length_counts_the_items_still_owed_outside_it() {
+        // A list of three whose first item is a list claiming every byte
+        // left: alone it would fit, but its two siblings are still owed.
+        let mut owed = vec![KIND_LIST, 3, KIND_LIST];
+        owed.extend(leb(4));
+        owed.extend([KIND_NULL; 4]);
+        assert!(read(&owed).is_err());
+        let mut nested = vec![KIND_LIST, 1];
+        nested.extend(&owed);
+        assert!(read(&nested).is_err());
+
+        let mut fits = vec![KIND_LIST, 3, KIND_LIST];
+        fits.extend(leb(2));
+        fits.extend([KIND_NULL; 4]);
+        assert_eq!(read(&fits).unwrap().into_list().unwrap().len(), 3);
+        let mut nested = vec![KIND_LIST, 1];
+        nested.extend(&fits);
+        assert!(read(&nested).is_ok());
+    }
 
     #[derive(Default)]
     struct TestRegisters {
