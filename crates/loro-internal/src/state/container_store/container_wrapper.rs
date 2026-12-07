@@ -531,6 +531,13 @@ impl ContainerWrapper {
         Ok(Self::decode_header(bytes)?.payload_offset)
     }
 
+    /// The container kind an encoded wrapper declares, and where its state
+    /// payload starts.
+    pub(crate) fn kind_and_payload_offset(bytes: &[u8]) -> LoroResult<(ContainerType, usize)> {
+        let header = Self::decode_header(bytes)?;
+        Ok((header.kind, header.payload_offset))
+    }
+
     #[allow(unused)]
     pub fn decode_parent(b: &[u8]) -> Option<ContainerID> {
         Self::decode_header(b).unwrap().parent

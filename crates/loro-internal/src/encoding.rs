@@ -2,6 +2,7 @@ pub(crate) mod arena;
 pub(crate) mod fast_snapshot;
 pub(crate) mod json_schema;
 mod outdated_encode_reordered;
+mod root_entries;
 mod shallow_snapshot;
 pub(crate) mod value;
 pub(crate) mod value_register;
@@ -563,6 +564,18 @@ impl LoroDoc {
             EncodeMode::FastSnapshot => fast_snapshot::decode_snapshot_blob_meta(parsed),
             EncodeMode::FastUpdates => fast_snapshot::decode_updates_blob_meta(parsed),
         }
+    }
+
+    /// The number of entries the root map `name` holds once `blob` is
+    /// imported into an empty document, read without building the map: a
+    /// snapshot's encoded entry count, plus the keys of any ops its import
+    /// replays; for updates, the distinct keys their ops set on the map.
+    /// Keys whose value was deleted count, as the map keeps them.
+    ///
+    /// Nothing is reserved from a count the blob declares. An outdated
+    /// encoding is refused with [`LoroError::ImportUnsupportedEncodingMode`].
+    pub fn count_root_entries(blob: &[u8], name: &str) -> LoroResult<u64> {
+        root_entries::count_root_map_entries(blob, name)
     }
 }
 

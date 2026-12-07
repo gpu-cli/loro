@@ -206,6 +206,32 @@ impl LoroDoc {
         InnerLoroDoc::decode_import_blob_meta(bytes, check_checksum)
     }
 
+    /// The number of entries the root map `name` holds once `blob` is
+    /// imported into an empty document, read without building the map, so a
+    /// reader can refuse a blob over its bound before importing it.
+    ///
+    /// A snapshot counts its encoded entries, plus the keys of any ops its
+    /// import replays; updates count the distinct keys their ops set on the
+    /// map. Keys whose value was deleted count, as the map keeps them.
+    /// Nothing is reserved from a count the blob declares. An outdated
+    /// encoding is refused.
+    ///
+    /// # Example
+    /// ```
+    /// use loro::{LoroDoc, ExportMode};
+    ///
+    /// let doc = LoroDoc::new();
+    /// let frames = doc.get_map("frames");
+    /// frames.insert("a", 1).unwrap();
+    /// frames.insert("b", 2).unwrap();
+    /// let snapshot = doc.export(ExportMode::Snapshot).unwrap();
+    /// assert_eq!(LoroDoc::count_root_entries(&snapshot, "frames").unwrap(), 2);
+    /// ```
+    #[inline]
+    pub fn count_root_entries(blob: &[u8], name: &str) -> LoroResult<u64> {
+        InnerLoroDoc::count_root_entries(blob, name)
+    }
+
     /// Set whether to record the timestamp of each change. Default is `false`.
     ///
     /// If enabled, the Unix timestamp will be recorded for each change automatically.

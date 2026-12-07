@@ -381,6 +381,39 @@ impl ChangeStore {
         Some(block.content.iter_dag_nodes())
     }
 
+    /// Every change in the imported store whose block `wanted` keeps (by the
+    /// block's peer and the counter it ends at), one block decoded at a time
+    /// and never kept: a block that does not decode is an error here, where
+    /// [`Self::visit_all_changes`] skips it.
+    pub(crate) fn try_visit_imported_changes(
+        &self,
+        wanted: &dyn Fn(PeerID, Counter) -> bool,
+        f: &mut dyn FnMut(&Change),
+    ) -> LoroResult<()> {
+        let blocks: Vec<Bytes> = self
+            .external_kv
+            .lock()
+            .scan(Bound::Unbounded, Bound::Unbounded)
+            .filter(|(id, _)| id.len() == 12)
+            .map(|(_, bytes)| bytes)
+            .collect();
+        for bytes in blocks {
+            let mut block = Arc::new(ChangesBlock::from_bytes(bytes)?);
+            if !wanted(block.peer, block.counter_range.1) {
+                continue;
+            }
+            block.ensure_changes(&self.arena)?;
+            let changes = block
+                .content
+                .try_changes()
+                .ok_or(LoroError::DecodeDataCorruptionError)?;
+            for c in changes.iter() {
+                f(c);
+            }
+        }
+        Ok(())
+    }
+
     pub fn visit_all_changes(&self, f: &mut dyn FnMut(&Change)) {
         self.ensure_block_loaded_in_range(Bound::Unbounded, Bound::Unbounded);
         let mut inner = self.inner.lock();
