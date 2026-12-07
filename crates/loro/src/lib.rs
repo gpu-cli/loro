@@ -52,8 +52,8 @@ pub use loro_internal::container::richtext::ExpandType;
 pub use loro_internal::container::{ContainerID, ContainerType, IntoContainerId};
 pub use loro_internal::cursor;
 pub use loro_internal::delta::{TreeDeltaItem, TreeDiff, TreeDiffItem, TreeExternalDiff};
-pub use loro_internal::encoding::ImportBlobMetadata;
 pub use loro_internal::encoding::{EncodedBlobMode, ExportMode};
+pub use loro_internal::encoding::{ImportBlobMetadata, RootMapEntries};
 pub use loro_internal::event::{EventTriggerKind, Index};
 pub use loro_internal::handler::TextDelta;
 pub use loro_internal::json;
@@ -206,15 +206,15 @@ impl LoroDoc {
         InnerLoroDoc::decode_import_blob_meta(bytes, check_checksum)
     }
 
-    /// The number of entries the root map `name` holds once `blob` is
-    /// imported into an empty document, read without building the map, so a
+    /// The entries the root map `name` holds once `blob` is imported into an
+    /// empty document, live and removed, read without building the map, so a
     /// reader can refuse a blob over its bound before importing it.
     ///
-    /// A snapshot counts its encoded entries, plus the keys of any ops its
-    /// import replays; updates count the distinct keys their ops set on the
-    /// map. Keys whose value was deleted count, as the map keeps them.
-    /// Nothing is reserved from a count the blob declares. An outdated
-    /// encoding is refused.
+    /// A snapshot counts its encoded entries, with the writes of any ops its
+    /// import replays applied; updates count the keys their ops set, by each
+    /// key's last write. A removed key counts in `removed`: the map keeps it
+    /// and builds it on first touch like a live one. Nothing is reserved from
+    /// a count the blob declares. An outdated encoding is refused.
     ///
     /// # Example
     /// ```
@@ -225,10 +225,11 @@ impl LoroDoc {
     /// frames.insert("a", 1).unwrap();
     /// frames.insert("b", 2).unwrap();
     /// let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-    /// assert_eq!(LoroDoc::count_root_entries(&snapshot, "frames").unwrap(), 2);
+    /// let entries = LoroDoc::count_root_entries(&snapshot, "frames").unwrap();
+    /// assert_eq!((entries.live, entries.removed), (2, 0));
     /// ```
     #[inline]
-    pub fn count_root_entries(blob: &[u8], name: &str) -> LoroResult<u64> {
+    pub fn count_root_entries(blob: &[u8], name: &str) -> LoroResult<RootMapEntries> {
         InnerLoroDoc::count_root_entries(blob, name)
     }
 

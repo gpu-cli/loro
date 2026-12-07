@@ -67,8 +67,10 @@ fn measure<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     (out, peak, LARGEST.load(Ordering::Relaxed))
 }
 
-fn count(blob: &[u8], name: &str) -> u64 {
-    LoroDoc::count_root_entries(blob, name).unwrap()
+/// The root map's entries as (live, removed).
+fn count(blob: &[u8], name: &str) -> (u64, u64) {
+    let entries = LoroDoc::count_root_entries(blob, name).unwrap();
+    (entries.live, entries.removed)
 }
 
 fn doc_with(peer: u64, keys: impl IntoIterator<Item = String>) -> LoroDoc {
@@ -82,39 +84,49 @@ fn doc_with(peer: u64, keys: impl IntoIterator<Item = String>) -> LoroDoc {
     doc
 }
 
+/// The live keys an import of `blob` builds.
+fn built(blob: &[u8], name: &str) -> u64 {
+    let imported = LoroDoc::new();
+    imported.import(blob).unwrap();
+    imported.get_map(name).len() as u64
+}
+
 #[test]
 fn counts_what_an_import_builds_in_every_export_mode() {
     let doc = doc_with(1, (0..10).map(|i| format!("f{i}")));
     doc.get_map("frames").delete("f0").unwrap();
     doc.get_map("links").insert("l", 1).unwrap();
     doc.commit();
-    // Ten keys, one of them deleted: the map keeps all ten.
-    let expected = 10;
 
     let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-    assert_eq!(count(&snapshot, "frames"), expected);
-    assert_eq!(count(&snapshot, "links"), 1);
-    assert_eq!(count(&snapshot, "absent"), 0);
+    assert_eq!(count(&snapshot, "frames"), (9, 1));
+    assert_eq!(count(&snapshot, "links"), (1, 0));
+    assert_eq!(count(&snapshot, "absent"), (0, 0));
 
     let at_head = doc
         .export(ExportMode::shallow_snapshot(&doc.oplog_frontiers()))
         .unwrap();
-    assert_eq!(count(&at_head, "frames"), expected);
+    assert_eq!(count(&at_head, "frames"), (9, 1));
 
     let updates = doc.export(ExportMode::all_updates()).unwrap();
-    assert_eq!(count(&updates, "frames"), expected);
-    assert_eq!(count(&updates, "links"), 1);
+    assert_eq!(count(&updates, "frames"), (9, 1));
+    assert_eq!(count(&updates, "links"), (1, 0));
 
     // A shallow snapshot whose import replays the ops after its root: three
-    // new keys, and one old key set again.
+    // new keys, one of them removed again, an old key removed, and the
+    // removed one set again.
     let root = doc.oplog_frontiers();
     let frames = doc.get_map("frames");
-    for key in ["n1", "n2", "n3", "f5"] {
+    for key in ["n1", "n2", "n3", "f0"] {
         frames.insert(key, 2).unwrap();
         doc.commit();
     }
+    for key in ["n1", "f5"] {
+        frames.delete(key).unwrap();
+        doc.commit();
+    }
     let replayed = doc.export(ExportMode::shallow_snapshot(&root)).unwrap();
-    assert_eq!(count(&replayed, "frames"), expected + 3);
+    assert_eq!(count(&replayed, "frames"), (11, 2));
 
     // Enough ops after the root that the export carries the latest state.
     for i in 0..2_000 {
@@ -122,15 +134,45 @@ fn counts_what_an_import_builds_in_every_export_mode() {
     }
     doc.commit();
     let overlaid = doc.export(ExportMode::shallow_snapshot(&root)).unwrap();
-    assert_eq!(count(&overlaid, "frames"), expected + 3 + 2_000);
+    assert_eq!(count(&overlaid, "frames"), (2_011, 2));
 
     for blob in [&snapshot, &at_head, &updates, &replayed, &overlaid] {
-        let imported = LoroDoc::new();
-        imported.import(blob).unwrap();
-        let built = imported.get_map("frames").len() as u64;
-        assert!(count(blob, "frames") >= built);
+        assert_eq!(count(blob, "frames").0, built(blob, "frames"));
     }
     assert!(LoroDoc::count_root_entries(b"not a loro blob", "frames").is_err());
+}
+
+#[test]
+fn the_last_write_to_a_key_decides_whether_it_is_live() {
+    // Two peers write one key concurrently; the greater (lamport, peer)
+    // wins, here a removal, and the other order a value.
+    let a = doc_with(1, ["k".to_string()]);
+    let b = LoroDoc::new();
+    b.set_peer_id(2).unwrap();
+    b.import(&a.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    a.get_map("frames").insert("k", 3).unwrap();
+    a.commit();
+    b.get_map("frames").delete("k").unwrap();
+    b.commit();
+    let merged = LoroDoc::new();
+    merged
+        .import(&a.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    merged
+        .import(&b.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    let live = merged.get_map("frames").len() as u64;
+    let updates = merged.export(ExportMode::all_updates()).unwrap();
+    assert_eq!(count(&updates, "frames"), (live, 1 - live));
+    for blob in [
+        merged.export(ExportMode::Snapshot).unwrap(),
+        merged
+            .export(ExportMode::shallow_snapshot(&merged.oplog_frontiers()))
+            .unwrap(),
+    ] {
+        assert_eq!(count(&blob, "frames"), (live, 1 - live));
+    }
 }
 
 #[test]
@@ -142,7 +184,7 @@ fn counts_a_packed_map_without_building_it() {
         .unwrap();
 
     let (counted, count_peak, count_largest) = measure(|| count(&body, "frames"));
-    assert_eq!(counted, ENTRIES as u64);
+    assert_eq!(counted, (ENTRIES as u64, 0));
     let (built, import_peak, _) = measure(|| {
         let imported = LoroDoc::new();
         imported.import(&body).unwrap();
